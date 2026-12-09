@@ -31,6 +31,32 @@ class SavePhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
   /// The completion handler block for capture and save photo operations.
   let completionHandler: SavePhotoDelegateCompletionHandler
 
+  // Fork: capture diagnostics. A capture can stall for several seconds between
+  // `capturePhoto` and `didFinishProcessingPhoto`, and then fail with the
+  // generic AVFoundation error -11800. These fields record when each phase of
+  // the capture was reached, so that a failure reports where the time went.
+  private let diagnosticsLock = NSLock()
+  private let createdAt = ProcessInfo.processInfo.systemUptime
+  private var phases: [(name: String, offset: TimeInterval)] = []
+  private var resolvedSettingsDescription: String?
+
+  /// The resolved capture settings and the time of each capture phase, in
+  /// milliseconds since this delegate was created (just before `capturePhoto`).
+  /// For example: `flash=on dims=4032x3024 begin+35ms shutter+410ms processed+8301ms`.
+  var captureDiagnostics: String {
+    diagnosticsLock.lock()
+    defer { diagnosticsLock.unlock() }
+    let timeline = phases.map { "\($0.name)+\(Int(($0.offset * 1000).rounded()))ms" }
+    return ([resolvedSettingsDescription].compactMap { $0 } + timeline).joined(separator: " ")
+  }
+
+  private func markPhase(_ name: String) {
+    let offset = ProcessInfo.processInfo.systemUptime - createdAt
+    diagnosticsLock.lock()
+    phases.append((name: name, offset: offset))
+    diagnosticsLock.unlock()
+  }
+
   /// The path for captured photo file.
   /// Exposed for unit tests to verify the captured photo file path.
   var filePath: String {
@@ -74,6 +100,7 @@ class SavePhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
       do {
         let data = photoDataProvider()
         try data?.writeToPath(strongSelf.path, options: .atomic)
+        strongSelf.markPhase("written")
         strongSelf.completionHandler(strongSelf.path, nil)
       } catch {
         strongSelf.completionHandler(nil, error)
@@ -83,9 +110,38 @@ class SavePhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
 
   func photoOutput(
     _ output: AVCapturePhotoOutput,
+    willBeginCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings
+  ) {
+    let dimensions = resolvedSettings.photoDimensions
+    let description =
+      "flash=\(resolvedSettings.isFlashEnabled ? "on" : "off") "
+      + "dims=\(dimensions.width)x\(dimensions.height)"
+    diagnosticsLock.lock()
+    resolvedSettingsDescription = description
+    diagnosticsLock.unlock()
+    markPhase("begin")
+  }
+
+  func photoOutput(
+    _ output: AVCapturePhotoOutput,
+    willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
+  ) {
+    markPhase("shutter")
+  }
+
+  func photoOutput(
+    _ output: AVCapturePhotoOutput,
+    didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
+  ) {
+    markPhase("captured")
+  }
+
+  func photoOutput(
+    _ output: AVCapturePhotoOutput,
     didFinishProcessingPhoto photo: AVCapturePhoto,
     error: Error?
   ) {
+    markPhase("processed")
     // The provider closure runs on `ioQueue` (see `handlePhotoCaptureResult`),
     // keeping the downscale off the capture callback thread.
     handlePhotoCaptureResult(error: error) { [maxPixelSize] in

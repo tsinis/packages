@@ -162,6 +162,33 @@ final class DefaultCamera: NSObject, Camera {
       details: error.domain)
   }
 
+  /// Fork: the error of a failed photo capture, with its cause in the message.
+  ///
+  /// AVFoundation reports most capture failures as the generic -11800
+  /// ("The operation could not be completed"). The real cause is in the
+  /// underlying error, and the Dart `CameraException` keeps only `code` and
+  /// `message`, so the cause and the capture phase timings go into `message`.
+  static func pigeonErrorFromCaptureError(_ error: NSError, diagnostics: String?) -> PigeonError {
+    var parts = ["\(error.domain) \(error.code)"]
+    var underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    var depth = 0
+    while let cause = underlying, depth < 3 {
+      parts.append("underlying \(cause.domain) \(cause.code)")
+      underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError
+      depth += 1
+    }
+    if let reason = error.localizedFailureReason, !reason.isEmpty {
+      parts.append("reason: \(reason)")
+    }
+    if let diagnostics = diagnostics, !diagnostics.isEmpty {
+      parts.append("capture: \(diagnostics)")
+    }
+    return PigeonError(
+      code: "Error \(error.code)",
+      message: "\(error.localizedDescription) [\(parts.joined(separator: "; "))]",
+      details: error.domain)
+  }
+
   private static func createConnection(
     captureDevice: CaptureDevice,
     videoFormat: FourCharCode,
@@ -207,7 +234,6 @@ final class DefaultCamera: NSObject, Camera {
     flashMode = captureDevice.hasFlash ? .auto : .off
 
     capturePhotoOutput = AVCapturePhotoOutput()
-    capturePhotoOutput.isHighResolutionCaptureEnabled = true
     capturePhotoOutput.avOutput.maxPhotoQualityPrioritization = .balanced
 
     videoCaptureSession.automaticallyConfiguresApplicationAudioSession = false
@@ -539,7 +565,34 @@ final class DefaultCamera: NSObject, Camera {
     streamingPendingFramesCount -= 1
   }
 
+  /// Configures `capturePhotoOutput` to allow capturing at the active format's highest supported
+  /// resolution. Must be called whenever `captureDevice` changes, since the active format's
+  /// supported dimensions can change with it.
+  ///
+  /// Port of flutter/packages#12372 (replaces the deprecated
+  /// `isHighResolutionCaptureEnabled`/`isHighResolutionPhotoEnabled`), with one fork difference:
+  /// only `ResolutionPreset.max` enables it, because only `.max` requests a high-resolution
+  /// photo in `captureToFile`. At the other presets the photo output keeps the AVFoundation
+  /// default, so it does not prepare its pipeline for photos (up to 48 MP on recent devices)
+  /// that are never requested.
+  private func configureMaxPhotoDimensions() {
+    guard mediaSettings.resolutionPreset == .max else { return }
+    if #available(iOS 16.0, *) {
+      // If the active format reports no supported dimensions, `capturePhotoOutput` keeps
+      // AVFoundation's own default rather than being left unconfigured.
+      if let maxSupportedDimensions = captureDevice.flutterActiveFormat.supportedMaxPhotoDimensions
+        .max(by: { Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height) })
+      {
+        capturePhotoOutput.maxPhotoDimensions = maxSupportedDimensions
+      }
+    } else {
+      capturePhotoOutput.isHighResolutionCaptureEnabled = true
+    }
+  }
+
   func start() {
+    configureMaxPhotoDimensions()
+
     videoCaptureSession.startRunning()
     audioCaptureSession.startRunning()
     // Open dualWide/triple cameras on their wide-angle constituent — the
@@ -786,10 +839,6 @@ final class DefaultCamera: NSObject, Camera {
   func captureToFile(completion: @escaping (Result<String, any Error>) -> Void) {
     var settings = AVCapturePhotoSettings()
 
-    if mediaSettings.resolutionPreset == .max {
-      settings.isHighResolutionPhotoEnabled = true
-    }
-
     let fileExtension: String
 
     let isHEVCCodecAvailable = capturePhotoOutput.availablePhotoCodecTypes.contains(
@@ -800,6 +849,15 @@ final class DefaultCamera: NSObject, Camera {
       fileExtension = "heif"
     } else {
       fileExtension = "jpg"
+    }
+
+    // After the HEIF branch, which replaces `settings` with a new instance.
+    if mediaSettings.resolutionPreset == .max {
+      if #available(iOS 16.0, *) {
+        settings.maxPhotoDimensions = capturePhotoOutput.maxPhotoDimensions
+      } else {
+        settings.isHighResolutionPhotoEnabled = true
+      }
     }
 
     settings.photoQualityPrioritization = .balanced
@@ -819,6 +877,10 @@ final class DefaultCamera: NSObject, Camera {
       return
     }
 
+    // Fork: lets the completion handler read the capture diagnostics of the
+    // delegate that calls it. Weak: the handler is owned by that delegate.
+    weak var diagnosticsSource: SavePhotoDelegate?
+
     let savePhotoDelegate = SavePhotoDelegate(
       path: path,
       ioQueue: photoIOQueue,
@@ -834,13 +896,17 @@ final class DefaultCamera: NSObject, Camera {
         }
 
         if let error = error {
-          completion(.failure(DefaultCamera.pigeonErrorFromNSError(error as NSError)))
+          completion(
+            .failure(
+              DefaultCamera.pigeonErrorFromCaptureError(
+                error as NSError, diagnostics: diagnosticsSource?.captureDiagnostics)))
         } else {
           assert(path != nil, "Path must not be nil if no error.")
           completion(.success(path!))
         }
       }
     )
+    diagnosticsSource = savePhotoDelegate
 
     assert(
       DispatchQueue.getSpecific(key: captureSessionQueueSpecificKey)
@@ -1316,6 +1382,8 @@ final class DefaultCamera: NSObject, Camera {
     }
     videoCaptureSession.addConnection(newConnection)
     videoCaptureSession.commitConfiguration()
+
+    configureMaxPhotoDimensions()
 
     completion(.success(()))
   }
